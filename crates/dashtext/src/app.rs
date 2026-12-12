@@ -46,7 +46,24 @@ impl Global for Windows {}
 pub fn init(cx: &mut App) {
     cx.set_global(Windows::default());
 
-    cx.on_action(|_: &commands::Quit, cx| cx.quit());
+    cx.on_action(|_: &commands::Quit, cx| {
+        // Finish dispatch before updating the window that may have sent Quit.
+        cx.defer(|cx| {
+            if let Some((handle, view)) = cx.global::<Windows>().capture.clone()
+                // A typed handle update would borrow Root, which the stash
+                // error notification also needs.
+                && !cx
+                    .update_window(handle.into(), |_, window, cx| {
+                        view.update(cx, |this, cx| this.can_close(window, cx))
+                            .unwrap_or(true)
+                    })
+                    .unwrap_or(true)
+            {
+                return;
+            }
+            cx.quit();
+        });
+    });
     cx.on_action(|_: &commands::QuickCapture, cx| open_capture(cx));
 
     // Linux and Windows have no application that outlives its windows; on
@@ -213,5 +230,87 @@ fn window_options() -> WindowOptions {
         // every compositor, including those without server-side decorations.
         window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
         ..TitleBar::window_options()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::AppContext as _;
+    use gpui_kit::TestAppContext;
+    use gpui_kit::VisualTestContext;
+    use gpui_kit::WindowHandle;
+    use gpui_kit::base::Root;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::test::TestWindowExt as _;
+
+    use super::Windows;
+    use crate::library::Library;
+    use crate::test_support;
+
+    fn pending_capture(
+        cx: &mut TestAppContext,
+        dir: &tempfile::TempDir,
+    ) -> (WindowHandle<Root>, rusqlite::Connection) {
+        let window = cx.update(|cx| {
+            super::init(cx);
+            super::open_capture(cx);
+            cx.global::<Windows>().capture.as_ref().expect("capture").0
+        });
+        cx.run_until_parked();
+        let db = rusqlite::Connection::open(dir.path().join("library.db")).expect("open database");
+        db.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON settings BEGIN SELECT RAISE(ABORT,'busy'); END;",
+        )
+        .expect("block stash writes");
+        cx.update_window(window.into(), |_, window, cx| window.input("pending  ", cx))
+            .expect("capture");
+        (window, db)
+    }
+
+    fn assert_stashed(cx: &mut TestAppContext) {
+        assert_eq!(
+            cx.update(|cx| Library::global(cx)
+                .read(cx)
+                .capture_buffer()
+                .expect("buffer")),
+            "pending  "
+        );
+    }
+
+    #[gpui_kit::test]
+    fn failed_stash_blocks_escape_and_compositor_close_until_retry(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx, &[]);
+        let (window, db) = pending_capture(cx, &dir);
+        cx.update_window(window.into(), |_, window, cx| window.press("escape", cx))
+            .expect("escape");
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(!window.notifications(cx).is_empty());
+        })
+        .expect("escape kept the capture open");
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        assert!(!visual.simulate_close());
+        db.execute_batch("DROP TRIGGER fail").expect("allow writes");
+        assert!(visual.simulate_close());
+        assert_stashed(cx);
+    }
+
+    #[gpui_kit::test]
+    fn failed_stash_on_quit_reports_the_error_and_allows_retry(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx, &[]);
+        let (window, db) = pending_capture(cx, &dir);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.press("secondary-q", cx);
+        })
+        .expect("quit");
+        cx.run_until_parked();
+        db.execute_batch("DROP TRIGGER fail").expect("allow writes");
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(!window.notifications(cx).is_empty());
+            window.press("secondary-q", cx);
+        })
+        .expect("retry quit");
+        cx.run_until_parked();
+        assert_stashed(cx);
     }
 }
