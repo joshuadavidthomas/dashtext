@@ -1372,6 +1372,7 @@ dependencies = [
  "env_logger",
  "gpui-kit",
  "log",
+ "rusqlite",
  "tempfile",
 ]
 

@@ -109,7 +109,11 @@ impl DraftsWindow {
             }),
             cx.subscribe_in(&list, window, Self::on_list_event),
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
-                DraftEditorEvent::Created(id) => this.select_in_list(*id, window, cx),
+                DraftEditorEvent::Created(id) => {
+                    if this.editor.read(cx).draft_id() == Some(*id) {
+                        this.select_in_list(Some(*id), window, cx);
+                    }
+                }
             }),
             cx.observe_window_appearance(window, |_, window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
@@ -118,8 +122,7 @@ impl DraftsWindow {
 
         let closing_editor = editor.clone();
         window.on_window_should_close(cx, move |_, cx| {
-            closing_editor.update(cx, DraftEditor::finish);
-            true
+            closing_editor.update(cx, DraftEditor::finish)
         });
 
         // The status bar reads the clock, which no entity tracks; redraw it as
@@ -155,8 +158,13 @@ impl DraftsWindow {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, DraftEditor::finish);
-        window.remove_window();
+        if self.can_close(cx) {
+            window.remove_window();
+        }
+    }
+
+    pub fn can_close(&self, cx: &mut Context<Self>) -> bool {
+        self.editor.update(cx, DraftEditor::finish)
     }
 
     fn scope(&self) -> Scope {
@@ -227,10 +235,9 @@ impl DraftsWindow {
     }
 
     fn set_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        if scope == self.scope() {
+        if scope == self.scope() || !self.editor.update(cx, DraftEditor::finish) {
             return;
         }
-        self.editor.update(cx, DraftEditor::save);
         self.workspace.set_scope(scope);
         if let Err(error) = self.library.read(cx).save_workspace(&self.workspace) {
             log::warn!("could not remember the selected scope: {error:#}");
@@ -254,16 +261,15 @@ impl DraftsWindow {
     }
 
     fn open(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
-        let id = draft.id();
         self.editor
             .update(cx, |editor, cx| editor.open(draft, window, cx));
-        self.select_in_list(id, window, cx);
+        self.select_in_list(self.editor.read(cx).draft_id(), window, cx);
         self.sync_menus(cx);
     }
 
-    fn select_in_list(&mut self, id: DraftId, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_in_list(&mut self, id: Option<DraftId>, window: &mut Window, cx: &mut Context<Self>) {
         self.list.update(cx, |list, cx| {
-            let ix = list.delegate().position_of(id);
+            let ix = id.and_then(|id| list.delegate().position_of(id));
             list.set_selected_index(ix, window, cx);
             if ix.is_some() {
                 list.scroll_to_selected_item(window, cx);
@@ -286,11 +292,7 @@ impl DraftsWindow {
     fn new_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |editor, cx| editor.new_draft(window, cx));
-        self.list.update(cx, |list, cx| {
-            list.set_selected_index(None, window, cx);
-            // Selecting does not notify; the list view is cached.
-            cx.notify();
-        });
+        self.select_in_list(self.editor.read(cx).draft_id(), window, cx);
         self.sync_menus(cx);
         cx.notify();
     }
@@ -310,9 +312,7 @@ impl DraftsWindow {
         let Some(draft) = list.read(cx).delegate().draft_at(ix).cloned() else {
             return;
         };
-        self.editor
-            .update(cx, |editor, cx| editor.open(draft, window, cx));
-        self.sync_menus(cx);
+        self.open(draft, window, cx);
         if focus_editor {
             self.editor.focus_handle(cx).focus(window, cx);
         }
@@ -341,6 +341,10 @@ impl DraftsWindow {
         else {
             return;
         };
+        // Unflagging here would remove the row before we could switch drafts.
+        if self.scope() == Scope::Flagged && !self.editor.update(cx, DraftEditor::save) {
+            return;
+        }
         let neighbor = self.neighbor_of(draft.id(), cx);
         let result = self.library.update(cx, |library, cx| {
             library.set_flagged(draft.id(), !draft.is_flagged(), cx)
@@ -376,7 +380,9 @@ impl DraftsWindow {
     /// Moves the current draft to `folder`, then shows its neighbor if it
     /// left the current scope. Offers to undo the move.
     fn move_current(&mut self, folder: Folder, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, DraftEditor::save);
+        if !self.editor.update(cx, DraftEditor::save) {
+            return;
+        }
         let Some(draft) = self.current_draft(cx) else {
             return;
         };
@@ -1033,6 +1039,81 @@ mod tests {
         // Let the autosave debounce elapse.
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
+    }
+
+    fn fail_writes(dir: &tempfile::TempDir, operation: &str) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open(dir.path().join("library.db")).expect("open library");
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail BEFORE {operation} ON drafts BEGIN SELECT RAISE(ABORT, 'busy'); END;"
+        )).expect("install trigger");
+        db
+    }
+
+    #[gpui_kit::test]
+    fn failed_update_keeps_the_open_draft_and_selection_until_retry(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx, &["Older", "Newer"]);
+        let (window, drafts) = open_drafts(cx);
+        let db = fail_writes(&dir, "UPDATE OF content");
+
+        type_keys(cx, window, &["text: edit", "escape"]);
+        type_keys(cx, window, &["down"]);
+        assert_eq!(open_content(cx, &drafts).as_deref(), Some("Newer"));
+        assert_eq!(
+            cx.update(|cx| drafts.read(cx).list.read(cx).selected_index()),
+            Some(super::IndexPath::new(0))
+        );
+        type_keys(
+            cx,
+            window,
+            &["secondary-n", "secondary-3", "secondary-shift-a"],
+        );
+        cx.update(|cx| {
+            let view = drafts.read(cx);
+            assert_eq!(view.scope(), Scope::Inbox);
+            assert_eq!(
+                view.list.read(cx).selected_index(),
+                Some(super::IndexPath::new(0))
+            );
+            assert!(view.editor.read(cx).error().is_some());
+        });
+        assert_eq!(open_content(cx, &drafts).as_deref(), Some("Newer"));
+        assert_eq!(test_support::contents(cx, Scope::Inbox), ["Newer", "Older"]);
+
+        db.execute_batch("DROP TRIGGER fail").expect("allow retry");
+        type_keys(cx, window, &["escape"]);
+        type_keys(cx, window, &["down"]);
+        assert_eq!(open_content(cx, &drafts).as_deref(), Some("Older"));
+        assert_eq!(
+            test_support::contents(cx, Scope::Inbox),
+            ["Newer edit", "Older"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn failed_insert_vetoes_window_close_until_retry(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx, &[]);
+        let (window, _) = open_drafts(cx);
+        let db = fail_writes(&dir, "INSERT");
+        type_keys(cx, window, &["text:pending", "secondary-w"]);
+        let mut visual = gpui_kit::VisualTestContext::from_window(window.into(), cx);
+        assert!(!visual.simulate_close());
+        assert!(test_support::contents(cx, Scope::Inbox).is_empty());
+
+        db.execute_batch("DROP TRIGGER fail").expect("allow retry");
+        assert!(visual.simulate_close());
+        assert_eq!(test_support::contents(cx, Scope::Inbox), ["pending"]);
+    }
+
+    #[gpui_kit::test]
+    fn failed_blank_discard_can_be_retried(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx, &["x"]);
+        let (window, drafts) = open_drafts(cx);
+        let db = fail_writes(&dir, "DELETE");
+        type_keys(cx, window, &["backspace", "secondary-n"]);
+        assert!(open_content(cx, &drafts).is_some());
+        db.execute_batch("DROP TRIGGER fail").expect("allow retry");
+        type_keys(cx, window, &["secondary-n"]);
+        assert!(test_support::contents(cx, Scope::Inbox).is_empty());
     }
 
     #[gpui_kit::test]

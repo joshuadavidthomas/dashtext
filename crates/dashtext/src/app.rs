@@ -37,7 +37,7 @@ pub const APP_ID: &str = "app.dashtext.Dashtext";
 /// the existing one forward.
 #[derive(Default)]
 struct Windows {
-    drafts: Option<WindowHandle<Root>>,
+    drafts: Option<(WindowHandle<Root>, WeakEntity<DraftsWindow>)>,
     capture: Option<(WindowHandle<Root>, WeakEntity<CaptureWindow>)>,
 }
 
@@ -46,7 +46,13 @@ impl Global for Windows {}
 pub fn init(cx: &mut App) {
     cx.set_global(Windows::default());
 
-    cx.on_action(|_: &commands::Quit, cx| cx.quit());
+    cx.on_action(|_: &commands::Quit, cx| {
+        cx.defer(|cx| {
+            if drafts_can_close(cx) {
+                cx.quit();
+            }
+        });
+    });
     cx.on_action(|_: &commands::QuickCapture, cx| open_capture(cx));
 
     // Linux and Windows have no application that outlives its windows; on
@@ -58,6 +64,15 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+}
+
+fn drafts_can_close(cx: &mut App) -> bool {
+    let drafts = cx
+        .global::<Windows>()
+        .drafts
+        .as_ref()
+        .and_then(|(_, view)| view.upgrade());
+    drafts.is_none_or(|view| view.update(cx, |this, cx| this.can_close(cx)))
 }
 
 /// Clicking the Dock icon with no windows open brings the drafts back.
@@ -77,7 +92,7 @@ pub fn handle(request: Request, cx: &mut App) {
 }
 
 pub fn open_drafts(cx: &mut App) {
-    if let Some(handle) = cx.global::<Windows>().drafts
+    if let Some((handle, _)) = cx.global::<Windows>().drafts.clone()
         && handle
             .update(cx, |_, window, _| window.activate_window())
             .is_ok()
@@ -101,13 +116,15 @@ pub fn open_drafts(cx: &mut App) {
         window.set_window_title("Dashtext");
         cx.new(|cx| DraftsWindow::new(window, cx))
     }) {
-        Ok((handle, _)) => {
+        Ok((handle, view)) => {
             if let Err(error) =
                 handle.update(cx, |_, window, cx| warn_if_software_rendering(window, cx))
             {
                 log::debug!("drafts window closed immediately: {error}");
             }
-            cx.global_mut::<Windows>().drafts = handle.downcast::<Root>();
+            cx.global_mut::<Windows>().drafts = handle
+                .downcast::<Root>()
+                .map(|handle| (handle, view.downgrade()));
         }
         Err(error) => log::error!("could not open the drafts window: {error:#}"),
     }
@@ -213,5 +230,48 @@ fn window_options() -> WindowOptions {
         // every compositor, including those without server-side decorations.
         window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
         ..TitleBar::window_options()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dashtext_core::Scope;
+    use gpui_kit::AppContext as _;
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt as _;
+
+    use super::Windows;
+    use crate::test_support;
+
+    #[gpui_kit::test]
+    fn quit_retries_unsaved_draft_edits(cx: &mut TestAppContext) {
+        let dir = test_support::init(cx, &["draft"]);
+        let window = cx.update(|cx| {
+            super::init(cx);
+            super::open_drafts(cx);
+            cx.global::<Windows>().drafts.as_ref().expect("drafts").0
+        });
+        cx.run_until_parked();
+        let db = rusqlite::Connection::open(dir.path().join("library.db")).expect("open library");
+        db.execute_batch(
+            "CREATE TRIGGER fail BEFORE UPDATE OF content ON drafts BEGIN SELECT RAISE(ABORT,'busy'); END;",
+        ).expect("install trigger");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.input(" edit", cx);
+            window.press("secondary-q", cx);
+        })
+        .expect("drafts window");
+        cx.run_until_parked();
+        // GPUI's test platform ignores quit(), so check the veto directly.
+        assert!(!cx.update(super::drafts_can_close));
+        assert_eq!(test_support::contents(cx, Scope::Inbox), ["draft"]);
+
+        db.execute_batch("DROP TRIGGER fail").expect("allow retry");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.press("secondary-q", cx);
+        })
+        .expect("drafts window");
+        cx.run_until_parked();
+        assert_eq!(test_support::contents(cx, Scope::Inbox), ["draft edit"]);
     }
 }
