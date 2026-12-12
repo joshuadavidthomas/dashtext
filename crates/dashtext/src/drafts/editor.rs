@@ -14,6 +14,7 @@ use gpui_kit::InteractiveElement as _;
 use gpui_kit::IntoElement;
 use gpui_kit::ParentElement as _;
 use gpui_kit::Render;
+use gpui_kit::SharedString;
 use gpui_kit::Styled as _;
 use gpui_kit::Subscription;
 use gpui_kit::Task;
@@ -40,8 +41,9 @@ pub struct DraftEditor {
     input: Entity<TextareaState>,
     /// The library's copy of the open draft; `None` for a new, unsaved draft.
     draft: Option<Draft>,
-    /// Whether the text has changes not yet written to the library.
-    dirty: bool,
+    /// Compare against the last loaded or saved text because a command can
+    /// run before the final input change event arrives.
+    saved_text: SharedString,
     /// Ignores the change event produced by loading text programmatically.
     loading: bool,
     save_task: Task<()>,
@@ -78,7 +80,7 @@ impl DraftEditor {
             library,
             input,
             draft: None,
-            dirty: false,
+            saved_text: SharedString::default(),
             loading: false,
             save_task: Task::ready(()),
             stats: TextStats::default(),
@@ -97,10 +99,9 @@ impl DraftEditor {
 
     /// Opens `draft`, saving (or discarding) the one being edited.
     pub fn open(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
-        if self.draft_id() == Some(draft.id()) {
+        if self.draft_id() == Some(draft.id()) || !self.finish(cx) {
             return;
         }
-        self.finish(cx);
         if let Err(error) = self.library.read(cx).mark_accessed(draft.id()) {
             log::warn!("could not record access to {}: {error}", draft.id());
         }
@@ -109,8 +110,9 @@ impl DraftEditor {
 
     /// Starts a new, unsaved draft.
     pub fn new_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish(cx);
-        self.load(None, window, cx);
+        if self.finish(cx) {
+            self.load(None, window, cx);
+        }
     }
 
     /// Takes `draft` as the library's latest copy if it is the open draft.
@@ -145,17 +147,25 @@ impl DraftEditor {
     }
 
     /// Writes pending changes to the library now.
-    pub fn save(&mut self, cx: &mut Context<Self>) {
+    pub fn save(&mut self, cx: &mut Context<Self>) -> bool {
         self.save_task = Task::ready(());
-        if !self.dirty {
-            return;
-        }
         let text = self.input.read(cx).value();
+        if text == self.saved_text {
+            if self.error.take().is_some() {
+                cx.notify();
+            }
+            return true;
+        }
         let result = match self.draft_id() {
             Some(id) => self
                 .library
                 .update(cx, |library, cx| library.update_content(id, &text, cx)),
-            None if text.trim().is_empty() => return,
+            None if text.trim().is_empty() => {
+                self.saved_text = text;
+                self.error = None;
+                cx.notify();
+                return true;
+            }
             None => {
                 let created = self
                     .library
@@ -170,7 +180,7 @@ impl DraftEditor {
         match result {
             Ok(draft) => {
                 self.draft = Some(draft);
-                self.dirty = false;
+                self.saved_text = text;
                 self.error = None;
             }
             Err(error) => {
@@ -179,6 +189,7 @@ impl DraftEditor {
             }
         }
         cx.notify();
+        self.error.is_none()
     }
 
     /// Saves the open draft, or discards it if it is blank. Call before the
@@ -186,7 +197,7 @@ impl DraftEditor {
     ///
     /// Blank drafts in the trash are kept: they are there on purpose, and
     /// the move to the trash may still be undone.
-    pub fn finish(&mut self, cx: &mut Context<Self>) {
+    pub fn finish(&mut self, cx: &mut Context<Self>) -> bool {
         let blank = self.input.read(cx).value().trim().is_empty();
         let trashed = self
             .draft
@@ -200,7 +211,15 @@ impl DraftEditor {
                     .update(cx, |library, cx| library.delete(id, cx))
                 {
                     log::warn!("could not discard empty draft {id}: {error:#}");
+                    self.error = Some("Couldn’t discard this empty draft. Try again.".into());
+                    cx.notify();
+                    return false;
                 }
+                self.draft = None;
+                self.saved_text = self.input.read(cx).value();
+                self.error = None;
+                cx.notify();
+                true
             }
             _ => self.save(cx),
         }
@@ -221,7 +240,7 @@ impl DraftEditor {
         });
         self.loading = false;
         self.draft = draft;
-        self.dirty = false;
+        self.saved_text = self.input.read(cx).value();
         self.error = None;
         cx.notify();
     }
@@ -235,7 +254,6 @@ impl DraftEditor {
     ) {
         match event {
             InputEvent::Change if !self.loading => {
-                self.dirty = true;
                 self.stats = TextStats::of(&self.input.read(cx).value());
                 if self.draft.is_none() {
                     // Create immediately so the draft shows up in the list as it is typed.
@@ -245,7 +263,9 @@ impl DraftEditor {
                 }
                 cx.notify();
             }
-            InputEvent::Blur => self.save(cx),
+            InputEvent::Blur => {
+                self.save(cx);
+            }
             InputEvent::Change | InputEvent::Focus | InputEvent::PressEnter { .. } => {}
         }
     }
