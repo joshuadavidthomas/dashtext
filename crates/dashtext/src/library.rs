@@ -16,9 +16,6 @@ use gpui_kit::Entity;
 use gpui_kit::EventEmitter;
 use gpui_kit::Global;
 
-/// Settings key holding unsaved quick capture text across restarts.
-const CAPTURE_BUFFER_KEY: &str = "capture.buffer";
-
 /// Drafts in the trash longer than this are deleted for good.
 const TRASH_RETENTION: Duration = Duration::from_hours(30 * 24);
 
@@ -178,17 +175,31 @@ impl Library {
         Ok(removed)
     }
 
+    pub fn commit_capture(
+        &mut self,
+        content: &str,
+        flagged: bool,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let draft = self.store.commit_capture(content, flagged)?;
+        self.changed(LibraryEvent::Saved(draft), cx);
+        Ok(())
+    }
+
     /// Unsaved quick capture text, kept so closing the capture window (or
     /// quitting) never loses what was typed.
     pub fn capture_buffer(&self) -> anyhow::Result<String> {
-        Ok(self.store.setting(CAPTURE_BUFFER_KEY)?.unwrap_or_default())
+        Ok(self
+            .store
+            .setting(Store::CAPTURE_BUFFER_KEY)?
+            .unwrap_or_default())
     }
 
     pub fn set_capture_buffer(&self, text: &str) -> anyhow::Result<()> {
         if text.is_empty() {
-            self.store.remove_setting(CAPTURE_BUFFER_KEY)?;
+            self.store.remove_setting(Store::CAPTURE_BUFFER_KEY)?;
         } else {
-            self.store.set_setting(CAPTURE_BUFFER_KEY, text)?;
+            self.store.set_setting(Store::CAPTURE_BUFFER_KEY, text)?;
         }
         Ok(())
     }

@@ -124,14 +124,14 @@ impl CaptureWindow {
         }
         let flagged = self.flagged;
         let result = self.library.update(cx, |library, cx| {
-            library.create(text.trim_end(), flagged, cx)
+            library.commit_capture(text.trim_end(), flagged, cx)
         });
         match result {
-            Ok(_) => {
+            Ok(()) => {
                 self.flagged = false;
                 self.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
-                self.stash(cx);
+                self.stash_task = Task::ready(());
                 window.remove_window();
             }
             Err(error) => {

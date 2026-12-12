@@ -108,6 +108,9 @@ pub struct Store {
 }
 
 impl Store {
+    /// Settings key holding unsaved quick capture text across restarts.
+    pub const CAPTURE_BUFFER_KEY: &str = "capture.buffer";
+
     /// Opens the library at `path`, creating and migrating it as needed.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -151,6 +154,15 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Save a quick capture and retire its recovery buffer in the same commit.
+    pub fn commit_capture(&self, content: &str, flagged: bool) -> Result<Draft> {
+        let tx = self.conn.unchecked_transaction()?;
+        let draft = self.create_draft(content, Folder::Inbox, flagged)?;
+        self.remove_setting(Self::CAPTURE_BUFFER_KEY)?;
+        tx.commit()?;
+        Ok(draft)
     }
 
     /// Creates a draft with `content` in `folder`.
@@ -701,6 +713,62 @@ mod tests {
         assert_eq!(
             store.default_workspace().expect("store operation"),
             workspace
+        );
+    }
+
+    #[test]
+    fn failed_buffer_delete_rolls_back_capture_and_retry_saves_once() {
+        let store = store();
+        store
+            .set_setting("capture.buffer", "earlier")
+            .expect("stash");
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_clear BEFORE DELETE ON settings
+             WHEN OLD.key = 'capture.buffer'
+             BEGIN SELECT RAISE(ABORT, 'cannot clear buffer'); END;",
+            )
+            .expect("install trigger");
+
+        assert!(store.commit_capture("latest", true).is_err());
+        assert!(
+            store
+                .drafts(Scope::All, Sort::default())
+                .expect("drafts")
+                .is_empty()
+        );
+        assert_eq!(
+            store.setting("capture.buffer").expect("buffer").as_deref(),
+            Some("earlier")
+        );
+
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_clear")
+            .expect("remove trigger");
+        let draft = store.commit_capture("latest", true).expect("retry");
+        assert_eq!(draft.content(), "latest");
+        assert!(draft.is_flagged());
+        assert_eq!(
+            store.drafts(Scope::Inbox, Sort::default()).expect("drafts"),
+            vec![draft]
+        );
+        assert_eq!(store.setting("capture.buffer").expect("buffer"), None);
+    }
+
+    #[test]
+    fn ordinary_draft_creation_preserves_unsaved_capture() {
+        let store = store();
+        store
+            .set_setting("capture.buffer", "pending")
+            .expect("stash");
+        store
+            .create_draft("editor", Folder::Inbox, false)
+            .expect("create");
+        assert_eq!(
+            store.setting("capture.buffer").expect("buffer").as_deref(),
+            Some("pending")
         );
     }
 
