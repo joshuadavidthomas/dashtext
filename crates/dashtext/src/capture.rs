@@ -91,11 +91,9 @@ impl CaptureWindow {
         // Closing from the compositor (rather than Esc or the title bar)
         // must keep the text too.
         let view = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            if let Err(error) = view.update(cx, Self::stash) {
-                log::debug!("capture view released before closing: {error}");
-            }
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |this, cx| this.can_close(window, cx))
+                .unwrap_or(true)
         });
 
         Self {
@@ -145,8 +143,20 @@ impl CaptureWindow {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.stash(cx);
-        window.remove_window();
+        if self.can_close(window, cx) {
+            window.remove_window();
+        }
+    }
+
+    pub fn can_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.stash(cx) {
+            return true;
+        }
+        window.push_notification(
+            Notification::error("Couldn’t keep this capture. Copy the text or try again."),
+            cx,
+        );
+        false
     }
 
     fn schedule_stash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -158,12 +168,14 @@ impl CaptureWindow {
         });
     }
 
-    fn stash(&mut self, cx: &mut Context<Self>) {
+    fn stash(&mut self, cx: &mut Context<Self>) -> bool {
         self.stash_task = Task::ready(());
         let text = self.text(cx);
         if let Err(error) = self.library.read(cx).set_capture_buffer(&text) {
             log::warn!("could not stash capture text: {error:#}");
+            return false;
         }
+        true
     }
 }
 
